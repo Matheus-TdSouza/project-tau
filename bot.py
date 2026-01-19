@@ -20,6 +20,9 @@ RSI_BUY_THRESHOLD = 30  # RSI < 30 para compra (sobrevendido)
 RSI_SELL_THRESHOLD = 70  # RSI > 70 para venda (sobrecomprado)
 ADX_PERIOD = 14  # Período padrão para ADX
 ADX_THRESHOLD = 30  # ADX > 30 indica tendência forte
+MACD_FAST = 12  # Período rápido para MACD
+MACD_SLOW = 26  # Período lento para MACD
+MACD_SIGNAL = 9  # Período para linha de sinal
 STOP_LOSS_PCT = -0.02  # -2% para stop-loss
 TAKE_PROFIT_PCT = 0.05  # +5% para take-profit
 entry_price = None  # Preço de entrada para stop/take (global, inicial None)
@@ -49,7 +52,7 @@ def armazenar_ohlc(moeda, o, h, l, c, v):
     conn.commit()
     conn.close()
 
-def carregar_historico(moeda, limite=max(MA_LONGA, RSI_PERIOD, ADX_PERIOD) + 1):
+def carregar_historico(moeda, limite=max(MA_LONGA, RSI_PERIOD, ADX_PERIOD, MACD_SLOW) + 1):
     conn = conectar_db()
     cursor = conn.cursor()
     cursor.execute("SELECT open_usd, high_usd, low_usd, close_usd, volume FROM precos_historicos WHERE moeda = %s ORDER BY data DESC LIMIT %s", (moeda, limite))
@@ -96,8 +99,8 @@ def calculate_adx(highs, lows, closes, period=ADX_PERIOD):
     for i in range(1, len(highs)):
         tr_high = highs[i] - highs[i-1]
         tr_low = lows[i-1] - lows[i]
-        tr_close = abs(highs[i] - closes[i-1])
-        tr.append(max(highs[i] - lows[i], tr_high, tr_low, tr_close))
+        prev_close = closes[i-1]
+        tr.append(max(highs[i] - lows[i], abs(highs[i] - prev_close), abs(lows[i] - prev_close)))
         plus_dm_val = max(tr_high, 0) if tr_high > tr_low else 0
         minus_dm_val = max(tr_low, 0) if tr_low > tr_high else 0
         plus_dm.append(plus_dm_val)
@@ -119,6 +122,27 @@ def calculate_adx(highs, lows, closes, period=ADX_PERIOD):
         dx = 100 * abs(plus_di - minus_di) / (plus_di + minus_di) if (plus_di + minus_di) != 0 else 0
         adx = (adx * (period - 1) + dx) / period
     return adx  # Último ADX
+
+def calculate_macd(closes, fast=MACD_FAST, slow=MACD_SLOW, signal=MACD_SIGNAL):
+    if len(closes) < slow:
+        return None, None, None
+    closes = np.array(closes)
+    ema_fast = pd_ema(closes, fast)  # Função auxiliar para EMA (definida abaixo)
+    ema_slow = pd_ema(closes, slow)
+    macd_line = ema_fast - ema_slow
+    macd_signal = pd_ema(macd_line[-signal - len(macd_line) + signal:], signal) if len(macd_line) >= signal else None
+    if macd_signal is None:
+        return None, None, None
+    macd_histogram = macd_line[-1] - macd_signal[-1]
+    return macd_line[-1], macd_signal[-1], macd_histogram  # Últimos valores
+
+def pd_ema(series, period):  # Função auxiliar para EMA usando numpy (similar a pandas ewm)
+    alpha = 2 / (period + 1)
+    ema = np.zeros_like(series)
+    ema[0] = series[0]
+    for i in range(1, len(series)):
+        ema[i] = alpha * series[i] + (1 - alpha) * ema[i-1]
+    return ema[-1] if len(ema) > 0 else None  # Retorna o último EMA, mas calcula todo para uso em MACD
 
 def atualizar_carteira(moeda, quantidade, preco, tipo):
     conn = conectar_db()
@@ -164,7 +188,7 @@ def checar_preco():
         
         # Carrega histórico
         opens, highs, lows, closes, volumes = carregar_historico(MOEDA)
-        if len(closes) < max(MA_LONGA, RSI_PERIOD, ADX_PERIOD) + 1:
+        if len(closes) < max(MA_LONGA, RSI_PERIOD, ADX_PERIOD, MACD_SLOW) + 1:
             print("Histórico insuficiente para calcular indicadores. Aguardando mais dados.")
             return
         
@@ -183,6 +207,12 @@ def checar_preco():
         if rsi is None or adx is None:
             return
         
+        # Calcula MACD (atual e anterior para detectar crossover)
+        macd_line_atual, macd_signal_atual, _ = calculate_macd(closes)
+        macd_line_anterior, macd_signal_anterior, _ = calculate_macd(closes[:-1])
+        if macd_line_atual is None or macd_line_anterior is None:
+            return
+        
         # Obtém saldo e quantidade atuais para cálculos dinâmicos (converte Decimal para float)
         conn = conectar_db()
         cursor = conn.cursor()
@@ -192,20 +222,24 @@ def checar_preco():
         qtd_atual = float(resultado[1]) if resultado else 0.0
         conn.close()
         
-        # Detecta crossover com filtros RSI e ADX
-        if ma_curta_anterior < ma_longa_anterior and ma_curta_atual > ma_longa_atual and rsi < RSI_BUY_THRESHOLD and adx > ADX_THRESHOLD:
+        # Detecta crossover com filtros RSI, ADX e MACD
+        if (ma_curta_anterior < ma_longa_anterior and ma_curta_atual > ma_longa_atual and
+            rsi < RSI_BUY_THRESHOLD and adx > ADX_THRESHOLD and
+            macd_line_anterior < macd_signal_anterior and macd_line_atual > macd_signal_atual):
             # Calcula quantidade dinâmica para compra (1% do saldo USD)
             qtd_compra = (saldo_usd * RISK_PCT) / preco_atual if preco_atual > 0 else 0
             if qtd_compra > 0:
-                print(f"Sinal de COMPRA confirmado (MA crossover + RSI + ADX). Comprando {qtd_compra:.8f} {MOEDA.upper()}.")
+                print(f"Sinal de COMPRA confirmado (MA crossover + RSI + ADX + MACD). Comprando {qtd_compra:.8f} {MOEDA.upper()}.")
                 atualizar_carteira(MOEDA, qtd_compra, preco_atual, 'COMPRA')
                 entry_price = preco_atual  # Define preço de entrada
         
-        elif ma_curta_anterior > ma_longa_anterior and ma_curta_atual < ma_longa_atual and rsi > RSI_SELL_THRESHOLD and adx > ADX_THRESHOLD:
+        elif (ma_curta_anterior > ma_longa_anterior and ma_curta_atual < ma_longa_atual and
+              rsi > RSI_SELL_THRESHOLD and adx > ADX_THRESHOLD and
+              macd_line_anterior > macd_signal_anterior and macd_line_atual < macd_signal_atual):
             # Calcula quantidade dinâmica para venda (1% da quantidade atual)
             qtd_venda = qtd_atual * RISK_PCT
             if qtd_venda > 0:
-                print(f"Sinal de VENDA confirmado (MA crossover + RSI + ADX). Vendendo {qtd_venda:.8f} {MOEDA.upper()}.")
+                print(f"Sinal de VENDA confirmado (MA crossover + RSI + ADX + MACD). Vendendo {qtd_venda:.8f} {MOEDA.upper()}.")
                 atualizar_carteira(MOEDA, qtd_venda, preco_atual, 'VENDA')
                 if qtd_atual - qtd_venda <= 0:  # Se vendeu tudo, reseta entry
                     entry_price = None
