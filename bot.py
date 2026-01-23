@@ -26,6 +26,7 @@ MACD_SLOW = 26  # Slow period for MACD
 MACD_SIGNAL = 9  # Period for signal line
 STOP_LOSS_PCT = -0.02  # -2% for stop-loss
 TAKE_PROFIT_PCT = 0.05  # +5% for take-profit
+MAX_EXPOSURE_PCT = 0.10  # Maxiumum of 10% USD balance on position
 entry_price = None  # Entry price for stop/take (global, initial None)
 
 def connect_db():
@@ -233,12 +234,22 @@ def check_price():
         if (short_ma_previous < long_ma_previous and short_ma_current > long_ma_current and
             rsi < RSI_BUY_THRESHOLD and adx > ADX_THRESHOLD and
             macd_line_previous < macd_signal_previous and macd_line_current > macd_signal_current):
-            # Calculate dynamic buy amount (1% of USD balance)
+            # Calculate proposed dynamic buy amount (1% of USD balance, subject to max exposure limit)
             buy_qty = (usd_balance * RISK_PCT) / current_price if current_price > 0 else 0
-            if buy_qty > 0:
+            current_position_value = current_qty * current_price
+            proposed_cost = buy_qty * current_price
+            new_position_value = current_position_value + proposed_cost
+            max_allowed_value = usd_balance * MAX_EXPOSURE_PCT
+            if new_position_value > max_allowed_value:
+                print(f"BUY signal ignored: Maximum exposure of {MAX_EXPOSURE_PCT*100}% reached or exceeded.")
+                return
+            elif buy_qty > 0:
                 print(f"BUY signal confirmed (MA crossover + RSI + ADX + MACD). Buying {buy_qty:.8f} {COIN.upper()}.")
                 update_portfolio(COIN, buy_qty, current_price, 'BUY')
-                entry_price = current_price  # Set entry price
+                if current_qty > 0:  # Avoid division by zero
+                    entry_price = (current_position_value + proposed_cost) / (current_qty + buy_qty)
+                else: 
+                    entry_price = current_price  # Set entry price
         
         elif (short_ma_previous > long_ma_previous and short_ma_current < long_ma_current and
               rsi > RSI_SELL_THRESHOLD and adx > ADX_THRESHOLD and
