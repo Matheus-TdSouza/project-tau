@@ -7,11 +7,12 @@ import os
 
 load_dotenv()
 
-COIN = 'solana'
-SYMBOL = 'SOLUSDT'
-INTERVAL = '5m'  # Same as bot
-LIMIT = 1000  # Max per call
-DAYS_BACK = 30  # How many days back to load
+# Read from .env or use defaults
+COIN = os.getenv('POPULATE_COIN', 'solana')
+SYMBOL = os.getenv('POPULATE_SYMBOL', 'SOLUSDT')
+INTERVAL = os.getenv('POPULATE_INTERVAL', '5m')
+LIMIT = int(os.getenv('POPULATE_LIMIT', '1000'))
+DAYS_BACK = int(os.getenv('POPULATE_DAYS', '30'))
 
 def connect_db():
     return mysql.connector.connect(
@@ -25,9 +26,11 @@ def insert_ohlc(coin, o, h, l, c, v, timestamp):
     conn = connect_db()
     cursor = conn.cursor()
     # Insert with converted timestamp (Binance gives ms, MySQL uses sec)
+    # ON DUPLICATE KEY UPDATE prevents duplicate errors on re-runs
     cursor.execute("""
         INSERT INTO historical_prices (coin, open_usd, high_usd, low_usd, close_usd, volume, date)
         VALUES (%s, %s, %s, %s, %s, %s, FROM_UNIXTIME(%s / 1000))
+        ON DUPLICATE KEY UPDATE close_usd=VALUES(close_usd), volume=VALUES(volume)
     """, (coin, o, h, l, c, v, timestamp))
     conn.commit()
     conn.close()
@@ -55,4 +58,5 @@ while start_time < end_time:
     print(f"Inserted {inserted} candles so far...")
     time.sleep(1)  # Avoid rate limit
 
-print(f"Completed! Inserted {inserted} historical candles.")
+print(f"Completed! Inserted {inserted} historical candles for {COIN}.")
+print(f"Configure via .env: POPULATE_COIN, POPULATE_SYMBOL, POPULATE_INTERVAL, POPULATE_LIMIT, POPULATE_DAYS")
